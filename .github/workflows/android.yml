@@ -1,0 +1,613 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/android.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: Android projesini hazirla
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname 'android/settings.gradle')"
+          cat > 'android/settings.gradle' <<'EOF_CLAW_0'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "OpenClaw"
+          include ':app'
+          EOF_CLAW_0
+          mkdir -p "$(dirname 'android/build.gradle')"
+          cat > 'android/build.gradle' <<'EOF_CLAW_1'
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+          }
+          EOF_CLAW_1
+          mkdir -p "$(dirname 'android/gradle.properties')"
+          cat > 'android/gradle.properties' <<'EOF_CLAW_2'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          EOF_CLAW_2
+          mkdir -p "$(dirname 'android/fetch_deps.sh')"
+          cat > 'android/fetch_deps.sh' <<'EOF_CLAW_3'
+          #!/usr/bin/env bash
+          # SDL2 ve eklentilerinin kaynaklarini indirir (internet gerekir).
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          mkdir -p deps && cd deps
+
+          get() {
+            local name="$1"; shift
+            if [ -d "$name" ] && [ -n "$(ls -A "$name" 2>/dev/null)" ]; then return 0; fi
+            mkdir -p "$name"
+            for url in "$@"; do
+              echo ">> $name <- $url"
+              if curl -fL --retry 3 --connect-timeout 30 "$url" -o "$name.tgz"; then
+                tar xzf "$name.tgz" -C "$name" --strip-components=1
+                rm -f "$name.tgz"
+                return 0
+              fi
+            done
+            echo "HATA: $name indirilemedi" >&2
+            exit 1
+          }
+
+          get SDL2        https://github.com/libsdl-org/SDL/releases/download/release-2.30.0/SDL2-2.30.0.tar.gz
+          get SDL2_image  https://github.com/libsdl-org/SDL_image/releases/download/release-2.8.2/SDL2_image-2.8.2.tar.gz
+          get SDL2_mixer  https://github.com/libsdl-org/SDL_mixer/releases/download/release-2.8.0/SDL2_mixer-2.8.0.tar.gz
+          get SDL2_ttf    https://github.com/libsdl-org/SDL_ttf/releases/download/release-2.22.0/SDL2_ttf-2.22.0.tar.gz
+          get SDL2_gfx    http://www.ferzkopp.net/Software/SDL2_gfx/SDL2_gfx-1.0.4.tar.gz \
+                          https://github.com/ferzkopp/SDL2_gfx/archive/refs/heads/master.tar.gz
+
+          # SDL2_ttf: freetype kaynagi tarball'da yoksa indir
+          if [ ! -f SDL2_ttf/external/freetype/CMakeLists.txt ] && [ -x SDL2_ttf/external/download.sh ]; then
+            (cd SDL2_ttf && ./external/download.sh)
+          fi
+
+          # SDL'in Java dosyalari (SDLActivity vb.)
+          mkdir -p ../app/src/main/java/org/libsdl/app
+          cp SDL2/android-project/app/src/main/java/org/libsdl/app/*.java ../app/src/main/java/org/libsdl/app/
+
+          # Oyun kodu <SDL2/SDL.h> bicimiyle include ediyor: duz bir SDL2/ klasoru olustur
+          mkdir -p include/SDL2
+          cp SDL2/include/*.h include/SDL2/
+          for h in SDL_image.h SDL_mixer.h SDL_ttf.h; do
+            f=$(find SDL2_image SDL2_mixer SDL2_ttf -maxdepth 2 -name "$h" | head -n1)
+            [ -n "$f" ] || { echo "HATA: $h bulunamadi" >&2; exit 1; }
+            cp "$f" include/SDL2/
+          done
+          cp SDL2_gfx/SDL2_gfxPrimitives.h SDL2_gfx/SDL2_gfxPrimitives_font.h SDL2_gfx/SDL2_framerate.h \
+             SDL2_gfx/SDL2_imageFilter.h SDL2_gfx/SDL2_rotozoom.h include/SDL2/
+          echo "Bagimliliklar hazir."
+          EOF_CLAW_3
+          mkdir -p "$(dirname 'android/app/build.gradle')"
+          cat > 'android/app/build.gradle' <<'EOF_CLAW_4'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.openclaw.game'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.openclaw.game'
+                  minSdk 21
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+                  ndk { abiFilters 'arm64-v8a' }
+                  externalNativeBuild {
+                      cmake {
+                          arguments '-DANDROID_STL=c++_shared'
+                          cppFlags '-std=c++17 -w'
+                      }
+                  }
+              }
+
+              externalNativeBuild {
+                  cmake {
+                      path 'src/main/cpp/CMakeLists.txt'
+                      version '3.22.1'
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                      // Kisisel kullanim icin debug anahtariyla imzala; boylece APK dogrudan kurulabilir.
+                      signingConfig signingConfigs.debug
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_1_8
+                  targetCompatibility JavaVersion.VERSION_1_8
+              }
+          }
+          EOF_CLAW_4
+          mkdir -p "$(dirname 'android/app/src/main/AndroidManifest.xml')"
+          cat > 'android/app/src/main/AndroidManifest.xml' <<'EOF_CLAW_5'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="true" />
+
+              <application
+                  android:label="OpenClaw"
+                  android:allowBackup="true"
+                  android:hardwareAccelerated="true">
+
+                  <activity
+                      android:name=".LauncherActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".ClawActivity"
+                      android:exported="false"
+                      android:screenOrientation="sensorLandscape"
+                      android:launchMode="singleTask"
+                      android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+                      android:configChanges="keyboardHidden|keyboard|orientation|screenSize|smallestScreenSize|screenLayout|uiMode|density|navigation|colorMode" />
+              </application>
+          </manifest>
+          EOF_CLAW_5
+          mkdir -p "$(dirname 'android/app/src/main/cpp/CMakeLists.txt')"
+          cat > 'android/app/src/main/cpp/CMakeLists.txt' <<'EOF_CLAW_6'
+          cmake_minimum_required(VERSION 3.18)
+          project(openclaw_android C CXX)
+
+          get_filename_component(REPO "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
+          get_filename_component(DEPS "${CMAKE_CURRENT_SOURCE_DIR}/../../../../deps" ABSOLUTE)
+
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+          # ---- SDL2 ve eklentileri (hepsi paylasimli kutuphane) ----
+          set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
+          set(SDL_TEST OFF CACHE BOOL "" FORCE)
+          set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+          add_subdirectory(${DEPS}/SDL2 SDL2)
+
+          # SDL2_image: sadece pcx/png/tga (stb arka ucu, harici kutuphane gerekmez)
+          set(SDL2IMAGE_VENDORED OFF CACHE BOOL "" FORCE)
+          set(SDL2IMAGE_SAMPLES OFF CACHE BOOL "" FORCE)
+          set(SDL2IMAGE_INSTALL OFF CACHE BOOL "" FORCE)
+          set(SDL2IMAGE_BACKEND_STB ON CACHE BOOL "" FORCE)
+          set(SDL2IMAGE_AVIF OFF CACHE BOOL "" FORCE)
+          set(SDL2IMAGE_JXL OFF CACHE BOOL "" FORCE)
+          set(SDL2IMAGE_TIF OFF CACHE BOOL "" FORCE)
+          set(SDL2IMAGE_WEBP OFF CACHE BOOL "" FORCE)
+          add_subdirectory(${DEPS}/SDL2_image SDL2_image)
+
+          # SDL2_mixer: WAV + MIDI(timidity). Harici codec yok.
+          set(SDL2MIXER_VENDORED OFF CACHE BOOL "" FORCE)
+          set(SDL2MIXER_SAMPLES OFF CACHE BOOL "" FORCE)
+          set(SDL2MIXER_INSTALL OFF CACHE BOOL "" FORCE)
+          set(SDL2MIXER_WAVE ON CACHE BOOL "" FORCE)
+          set(SDL2MIXER_FLAC OFF CACHE BOOL "" FORCE)
+          set(SDL2MIXER_MOD OFF CACHE BOOL "" FORCE)
+          set(SDL2MIXER_MP3 OFF CACHE BOOL "" FORCE)
+          set(SDL2MIXER_OPUS OFF CACHE BOOL "" FORCE)
+          set(SDL2MIXER_VORBIS OFF CACHE STRING "" FORCE)
+          set(SDL2MIXER_GME OFF CACHE BOOL "" FORCE)
+          set(SDL2MIXER_WAVPACK OFF CACHE BOOL "" FORCE)
+          set(SDL2MIXER_MIDI ON CACHE BOOL "" FORCE)
+          set(SDL2MIXER_MIDI_TIMIDITY ON CACHE BOOL "" FORCE)
+          set(SDL2MIXER_MIDI_NATIVE OFF CACHE BOOL "" FORCE)
+          set(SDL2MIXER_MIDI_FLUIDSYNTH OFF CACHE BOOL "" FORCE)
+          add_subdirectory(${DEPS}/SDL2_mixer SDL2_mixer)
+
+          # SDL2_ttf: freetype dahili, harfbuzz kapali
+          set(SDL2TTF_VENDORED ON CACHE BOOL "" FORCE)
+          set(SDL2TTF_HARFBUZZ OFF CACHE BOOL "" FORCE)
+          set(SDL2TTF_SAMPLES OFF CACHE BOOL "" FORCE)
+          set(SDL2TTF_INSTALL OFF CACHE BOOL "" FORCE)
+          add_subdirectory(${DEPS}/SDL2_ttf SDL2_ttf)
+
+          # SDL2_gfx: CMake dosyasi yok, 4 kaynak dosyadan statik kutuphane
+          add_library(SDL2_gfx STATIC
+              ${DEPS}/SDL2_gfx/SDL2_framerate.c
+              ${DEPS}/SDL2_gfx/SDL2_gfxPrimitives.c
+              ${DEPS}/SDL2_gfx/SDL2_imageFilter.c
+              ${DEPS}/SDL2_gfx/SDL2_rotozoom.c
+          )
+          target_include_directories(SDL2_gfx PUBLIC ${DEPS}/SDL2_gfx ${DEPS}/include)
+          target_link_libraries(SDL2_gfx PUBLIC SDL2::SDL2)
+
+          # ---- Oyunun kendi bagimliliklari ----
+          file(GLOB B2D_SRC
+              ${REPO}/Box2D/Box2D/Collision/*.cpp
+              ${REPO}/Box2D/Box2D/Collision/Shapes/*.cpp
+              ${REPO}/Box2D/Box2D/Common/*.cpp
+              ${REPO}/Box2D/Box2D/Dynamics/*.cpp
+              ${REPO}/Box2D/Box2D/Dynamics/Contacts/*.cpp
+              ${REPO}/Box2D/Box2D/Dynamics/Joints/*.cpp
+              ${REPO}/Box2D/Box2D/Rope/*.cpp
+          )
+          add_library(Box2Dlib STATIC ${B2D_SRC})
+          target_include_directories(Box2Dlib PUBLIC ${REPO}/Box2D)
+
+          file(GLOB WAP_SRC ${REPO}/libwap/*.cpp)
+          add_library(wap STATIC ${WAP_SRC})
+          target_include_directories(wap PUBLIC ${REPO}/libwap)
+
+          add_library(tinyxmllib STATIC
+              ${REPO}/ThirdParty/Tinyxml/tinyxml.cpp
+              ${REPO}/ThirdParty/Tinyxml/tinyxmlerror.cpp
+              ${REPO}/ThirdParty/Tinyxml/tinyxmlparser.cpp
+          )
+          target_include_directories(tinyxmllib PUBLIC ${REPO}/ThirdParty/Tinyxml)
+
+          # ---- Oyun ----
+          # SDLActivity "libmain.so" icindeki SDL_main sembolunu calistirir.
+          file(GLOB_RECURSE CLAW_SRC ${REPO}/OpenClaw/*.cpp)
+          # Resmi derleme listesinde olmayan, kullanilmayan dosya
+          list(FILTER CLAW_SRC EXCLUDE REGEX "MemoryPool\\.cpp$")
+          add_library(main SHARED ${CLAW_SRC})
+
+          # ONEMLI: SDL basliklari (<SDL2/SDL.h>) icin deps/include ilk sirada olmali;
+          # ThirdParty/SDL2 icindeki eski Windows basliklari kullanilmamali.
+          target_include_directories(main BEFORE PRIVATE ${DEPS}/include)
+          target_include_directories(main PRIVATE
+              ${REPO}
+              ${REPO}/OpenClaw
+              ${REPO}/OpenClaw/Engine
+              ${REPO}/Box2D
+              ${REPO}/libwap
+              ${REPO}/ThirdParty
+              ${REPO}/ThirdParty/Tinyxml
+          )
+          target_compile_definitions(main PRIVATE ANDROID SDL_MAIN_HANDLED)
+          target_compile_options(main PRIVATE -O2 -w -Wno-c++11-narrowing -fno-strict-aliasing)
+
+          target_link_libraries(main PRIVATE
+              wap tinyxmllib Box2Dlib SDL2_gfx
+              SDL2::SDL2 SDL2_image::SDL2_image SDL2_mixer::SDL2_mixer SDL2_ttf::SDL2_ttf
+              GLESv2 log android dl m
+          )
+          EOF_CLAW_6
+          mkdir -p "$(dirname 'android/app/src/main/java/com/openclaw/game/ClawActivity.java')"
+          cat > 'android/app/src/main/java/com/openclaw/game/ClawActivity.java' <<'EOF_CLAW_7'
+          package com.openclaw.game;
+
+          import org.libsdl.app.SDLActivity;
+
+          public class ClawActivity extends SDLActivity {
+              @Override
+              protected String[] getLibraries() {
+                  return new String[] {
+                      "SDL2",
+                      "SDL2_image",
+                      "SDL2_mixer",
+                      "SDL2_ttf",
+                      "main"
+                  };
+              }
+          }
+          EOF_CLAW_7
+          mkdir -p "$(dirname 'android/app/src/main/java/com/openclaw/game/LauncherActivity.java')"
+          cat > 'android/app/src/main/java/com/openclaw/game/LauncherActivity.java' <<'EOF_CLAW_8'
+          package com.openclaw.game;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+
+          /** Ilk kurulum ekrani: orijinal CLAW.REZ dosyasini telefondan secip oyunun klasorune kopyalar. */
+          public class LauncherActivity extends Activity {
+              private static final int REQ_PICK = 42;
+              private static final long MIN_REZ_BYTES = 50L * 1024 * 1024;
+
+              private TextView status;
+              private Button play;
+              private Button pick;
+              private volatile boolean busy = false;
+              private volatile String message = "";
+
+              private File rezFile() {
+                  return new File(getFilesDir(), "CLAW.REZ");
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setGravity(Gravity.CENTER);
+                  root.setPadding(48, 48, 48, 48);
+
+                  TextView title = new TextView(this);
+                  title.setText("OpenClaw");
+                  title.setTextSize(30);
+                  title.setGravity(Gravity.CENTER);
+
+                  status = new TextView(this);
+                  status.setTextSize(16);
+                  status.setGravity(Gravity.CENTER);
+                  status.setPadding(0, 32, 0, 32);
+
+                  pick = new Button(this);
+                  pick.setText("CLAW.REZ dosyasini sec");
+                  pick.setOnClickListener(v -> {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      i.addCategory(Intent.CATEGORY_OPENABLE);
+                      i.setType("*/*");
+                      startActivityForResult(i, REQ_PICK);
+                  });
+
+                  play = new Button(this);
+                  play.setText("Oyna");
+                  play.setOnClickListener(v -> startActivity(new Intent(this, ClawActivity.class)));
+
+                  root.addView(title);
+                  root.addView(status);
+                  root.addView(pick);
+                  root.addView(play);
+                  setContentView(root);
+                  refresh();
+              }
+
+              private void refresh() {
+                  File f = rezFile();
+                  boolean ready = f.exists() && f.length() >= MIN_REZ_BYTES;
+                  String text;
+                  if (busy) {
+                      text = "CLAW.REZ kopyalaniyor, lutfen bekleyin...";
+                  } else if (ready) {
+                      text = "CLAW.REZ hazir (" + (f.length() / (1024 * 1024)) + " MB).";
+                  } else {
+                      text = "Orijinal oyunun CLAW.REZ dosyasi gerekli.\nTelefonda bulunan CLAW.REZ dosyasini secin.";
+                  }
+                  if (message.length() > 0) {
+                      text = text + "\n\n" + message;
+                  }
+                  status.setText(text);
+                  play.setEnabled(ready && !busy);
+                  pick.setEnabled(!busy);
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == REQ_PICK && resultCode == RESULT_OK && data != null && data.getData() != null) {
+                      importRez(data.getData());
+                  }
+              }
+
+              private void importRez(final Uri uri) {
+                  busy = true;
+                  message = "";
+                  refresh();
+                  new Thread(() -> {
+                      File tmp = new File(getFilesDir(), "CLAW.REZ.tmp");
+                      String result;
+                      try {
+                          try (InputStream in = getContentResolver().openInputStream(uri);
+                               OutputStream out = new FileOutputStream(tmp)) {
+                              byte[] buf = new byte[1 << 16];
+                              int n;
+                              while ((n = in.read(buf)) > 0) {
+                                  out.write(buf, 0, n);
+                              }
+                          }
+                          if (isValidRez(tmp)) {
+                              File dst = rezFile();
+                              if (dst.exists()) {
+                                  dst.delete();
+                              }
+                              if (tmp.renameTo(dst)) {
+                                  result = "";
+                              } else {
+                                  result = "Dosya tasinamadi.";
+                              }
+                          } else {
+                              tmp.delete();
+                              result = "Bu dosya gecerli bir CLAW.REZ degil.";
+                          }
+                      } catch (Exception e) {
+                          tmp.delete();
+                          result = "Kopyalama hatasi: " + e.getMessage();
+                      }
+                      message = result;
+                      busy = false;
+                      runOnUiThread(this::refresh);
+                  }).start();
+              }
+
+              private boolean isValidRez(File f) {
+                  if (f.length() < MIN_REZ_BYTES) {
+                      return false;
+                  }
+                  try (FileInputStream in = new FileInputStream(f)) {
+                      byte[] head = new byte[32];
+                      int n = in.read(head);
+                      String s = new String(head, 0, Math.max(n, 0), "ISO-8859-1");
+                      return s.contains("RezMgr");
+                  } catch (Exception e) {
+                      return false;
+                  }
+              }
+          }
+          EOF_CLAW_8
+          mkdir -p "$(dirname 'OpenClaw/main.cpp')"
+          cat > 'OpenClaw/main.cpp' <<'EOF_CLAW_9'
+          //#define SDL_MAIN_HANDLED
+          //#pragma comment(linker, "/SUBSYSTEM:windows /ENTRY:mainCRTStartup")
+
+          #include "Engine/GameApp/MainLoop.h"
+          #include "ClawGameApp.h"
+
+          #ifdef ANDROID
+          #include <SDL2/SDL.h>
+          #include <unistd.h>
+          #include <cstdio>
+          #endif
+
+          ClawGameApp testApp;
+
+          int main(int argc, char* argv[]);
+
+          #ifdef ANDROID
+          // APK icindeki (assets/) dosyayi uygulamanin dahili klasorune kopyalar.
+          // overwrite=false ise dosya zaten varsa dokunmaz (kullanici ayarlari korunur).
+          static void CopyBundledAsset(const char* name, bool overwrite)
+          {
+              if (!overwrite && access(name, F_OK) == 0)
+              {
+                  return;
+              }
+
+              SDL_RWops* in = SDL_RWFromFile(name, "rb");
+              if (!in)
+              {
+                  SDL_Log("CopyBundledAsset: '%s' APK icinde bulunamadi", name);
+                  return;
+              }
+
+              FILE* out = fopen(name, "wb");
+              if (!out)
+              {
+                  SDL_Log("CopyBundledAsset: '%s' yazilamadi", name);
+                  SDL_RWclose(in);
+                  return;
+              }
+
+              char buf[16384];
+              size_t n;
+              while ((n = SDL_RWread(in, buf, 1, sizeof(buf))) > 0)
+              {
+                  fwrite(buf, 1, n, out);
+              }
+              fclose(out);
+              SDL_RWclose(in);
+          }
+
+          // SDLActivity bu sembolu libmain.so icinde arar ve oyun thread'inde cagirir.
+          extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char* argv[])
+          {
+              const char* dir = SDL_AndroidGetInternalStoragePath();
+              if (dir)
+              {
+                  if (chdir(dir) != 0)
+                  {
+                      SDL_Log("chdir(%s) basarisiz", dir);
+                  }
+              }
+
+              // CLAW.REZ launcher tarafindan ayni klasore kopyalanir.
+              CopyBundledAsset("ASSETS.ZIP", true);
+              CopyBundledAsset("config.xml", false);
+              CopyBundledAsset("clacon.ttf", false);
+              CopyBundledAsset("console02.tga", false);
+
+              return main(argc, argv);
+          }
+          #endif //ANDROID
+
+          int main(int argc, char* argv[])
+          {
+          #ifdef _CRTDBG_MAP_ALLOC
+              _CrtSetReportMode( _CRT_WARN, _CRTDBG_MODE_FILE );
+              _CrtSetReportFile( _CRT_WARN, _CRTDBG_FILE_STDOUT );
+              _CrtSetReportMode( _CRT_ERROR, _CRTDBG_MODE_FILE );
+              _CrtSetReportFile( _CRT_ERROR, _CRTDBG_FILE_STDOUT );
+              _CrtSetDbgFlag ( _CRTDBG_ALLOC_MEM_DF | _CRTDBG_LEAK_CHECK_DF );
+          #endif
+              return RunGameEngine(argc, argv);
+          }
+          EOF_CLAW_9
+          chmod +x android/fetch_deps.sh
+
+          # --- Kaynak yamalari (zaten uygulanmissa atlanir) ---
+          python3 - <<'PY_PATCH'
+          import re
+          def patch(path, old_fn):
+              s = open(path, 'rb').read().decode('utf-8', 'replace')
+              eol = '\r\n' if '\r\n' in s else '\n'
+              old, new = old_fn(eol)
+              if old not in s:
+                  assert new in s, path + ': yama blogu bulunamadi (depo surumu farkli olabilir)'
+                  print(path, 'zaten yamali')
+                  return
+              open(path, 'wb').write(s.replace(old, new).encode('utf-8'))
+              print(path, 'yamalandi')
+
+          def shared(eol):
+              old = eol.join(['#ifndef max', '#define max(a, b) ((a) < (b) ? (b) : (a))', '#endif'])
+              new = eol.join(['#if defined(_WIN32) && !defined(max)', '#define max(a, b) ((a) < (b) ? (b) : (a))', '#endif',
+                              '', '#ifndef _WIN32', '#include <algorithm>', 'using std::max;', '#endif'])
+              return old, new
+          patch('OpenClaw/Engine/SharedDefines.h', shared)
+
+          def logic(eol):
+              body = ['            if (g_pApp->GetDebugOptions()->bSkipMenu)', '            {',
+                      '                VChangeState(GameState_LoadingLevel);', '            }', '            else', '            {',
+                      '                VChangeState(GameState_Menu);', '            }']
+              old = eol.join(['#ifdef ANDROID', '            VChangeState(GameState_LoadingLevel);', '#else'] + body + ['#endif']) + eol
+              new = eol.join(body) + eol
+              return old, new
+          patch('OpenClaw/Engine/GameApp/BaseGameLogic.cpp', logic)
+          PY_PATCH
+
+          # --- Android icin oyun dosyalari (APK assets) ---
+          A=android/app/src/main/assets
+          mkdir -p "$A"
+          cp Build_Release/ASSETS.ZIP Build_Release/clacon.ttf Build_Release/console02.tga "$A/"
+          sed 's#<IsFullscreenDesktop>false</IsFullscreenDesktop>#<IsFullscreenDesktop>true</IsFullscreenDesktop>#' Build_Release/config.xml > "$A/config.xml"
+          grep -q '<IsFullscreenDesktop>true' "$A/config.xml"
+          ls -la "$A"
+
+      - name: SDL kutuphanelerini indir
+        run: bash android/fetch_deps.sh
+
+      - name: APK derle
+        run: gradle -p android assembleRelease --stacktrace
+
+      - name: APK yukle
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenClaw-apk
+          path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
